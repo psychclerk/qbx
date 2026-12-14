@@ -1,7 +1,9 @@
 //! QBX egui/eframe GUI runtime.
 //!
-//! Renders the parsed GuiNode tree (windows, layouts, controls) inside an
-//! `eframe::App`. Widgets bind to BASIC variables through the interpreter's
+//! Renders the parsed GuiNode tree inside an `eframe::App`. The first WINDOW
+//! node is the application's main window and fills the native viewport;
+//! additional WINDOW nodes are rendered as floating egui dialogs. Widgets bind
+//! to BASIC variables through the interpreter's
 //! scope stack. Events (ONCLICK / ONCHANGE / ONSUBMIT / ONCLOSE) are dispatched
 //! back into the interpreter by name.
 //!
@@ -38,6 +40,8 @@ pub struct QbxApp {
     pub alerts: Rc<RefCell<Vec<String>>>,
     pub notifications: Rc<RefCell<Vec<String>>>,
     pub close_requested: Rc<RefCell<bool>>,
+    /// Ensures the main window's ONCLOSE handlers fire only once per close.
+    pub close_dispatched: Rc<RefCell<bool>>,
     pub frame_count: usize,
     /// Pending events to dispatch on the interpreter. Each is (handler_name, args).
     pub event_queue: Rc<RefCell<Vec<(String, Vec<Value>)>>>,
@@ -55,6 +59,7 @@ impl QbxApp {
             alerts: Rc::new(RefCell::new(Vec::new())),
             notifications: Rc::new(RefCell::new(Vec::new())),
             close_requested: Rc::new(RefCell::new(false)),
+            close_dispatched: Rc::new(RefCell::new(false)),
             frame_count: 0,
             event_queue: Rc::new(RefCell::new(Vec::new())),
         };
@@ -90,9 +95,26 @@ impl eframe::App for QbxApp {
         self.drain_side_effects();
         self.dispatch_events();
 
-        // Render every WINDOW node as a top-level egui::Window.
+        // Render the parsed GuiNode tree. The first WINDOW node is the
+        // application's main window and fills the native viewport; any
+        // additional WINDOW nodes are rendered as floating dialogs.
         let windows_clone = self.windows.clone();
-        for (i, w) in windows_clone.iter().enumerate() {
+        let (main_window, extra_windows) = match windows_clone.split_first() {
+            Some(split) => split,
+            None => return,
+        };
+        {
+            let title = string_attr(main_window, "TITLE")
+                .or_else(|| main_window.name.clone())
+                .unwrap_or_else(|| "Main Window".to_string());
+            let main_name = main_window.name.clone().unwrap_or_else(|| "main".to_string());
+            let mut main_node = main_window.clone();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading(&title);
+                self.render_node(ui, &mut main_node, &format!("/{}", main_name));
+            });
+        }
+        for (i, w) in extra_windows.iter().enumerate() {
             let title = string_attr(w, "TITLE").unwrap_or_else(|| w.name.clone().unwrap_or_else(|| format!("Window {}", i+1)));
             let open = Rc::new(RefCell::new(true));
             let mut open_val = true;
@@ -143,6 +165,18 @@ impl eframe::App for QbxApp {
         }
 
         if *self.close_requested.borrow() {
+            // The main window fills the viewport, so its ONCLOSE handlers are
+            // fired once when the application is asked to close.
+            if !*self.close_dispatched.borrow() {
+                *self.close_dispatched.borrow_mut() = true;
+                for (kind, fname, args) in &main_window.events {
+                    if kind == "ONCLOSE" {
+                        let mut a = Vec::new();
+                        for _ in args { a.push(Value::Null); }
+                        self.event_queue.borrow_mut().push((fname.clone(), a));
+                    }
+                }
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
             // keep repainting while there are pending events
