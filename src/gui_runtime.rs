@@ -1,7 +1,9 @@
 //! QBX egui/eframe GUI runtime.
 //!
-//! Renders the parsed GuiNode tree (windows, layouts, controls) inside an
-//! `eframe::App`. Widgets bind to BASIC variables through the interpreter's
+//! Renders the parsed GuiNode tree inside an `eframe::App`. The first WINDOW
+//! node is the application's main window and fills the native viewport;
+//! additional WINDOW nodes are rendered as floating egui dialogs. Widgets bind
+//! to BASIC variables through the interpreter's
 //! scope stack. Events (ONCLICK / ONCHANGE / ONSUBMIT / ONCLOSE) are dispatched
 //! back into the interpreter by name.
 //!
@@ -38,6 +40,8 @@ pub struct QbxApp {
     pub alerts: Rc<RefCell<Vec<String>>>,
     pub notifications: Rc<RefCell<Vec<String>>>,
     pub close_requested: Rc<RefCell<bool>>,
+    /// Ensures the main window's ONCLOSE handlers fire only once per close.
+    pub close_dispatched: Rc<RefCell<bool>>,
     pub frame_count: usize,
     /// Pending events to dispatch on the interpreter. Each is (handler_name, args).
     pub event_queue: Rc<RefCell<Vec<(String, Vec<Value>)>>>,
@@ -55,6 +59,7 @@ impl QbxApp {
             alerts: Rc::new(RefCell::new(Vec::new())),
             notifications: Rc::new(RefCell::new(Vec::new())),
             close_requested: Rc::new(RefCell::new(false)),
+            close_dispatched: Rc::new(RefCell::new(false)),
             frame_count: 0,
             event_queue: Rc::new(RefCell::new(Vec::new())),
         };
@@ -90,9 +95,26 @@ impl eframe::App for QbxApp {
         self.drain_side_effects();
         self.dispatch_events();
 
-        // Render every WINDOW node as a top-level egui::Window.
+        // Render the parsed GuiNode tree. The first WINDOW node is the
+        // application's main window and fills the native viewport; any
+        // additional WINDOW nodes are rendered as floating dialogs.
         let windows_clone = self.windows.clone();
-        for (i, w) in windows_clone.iter().enumerate() {
+        let (main_window, extra_windows) = match windows_clone.split_first() {
+            Some(split) => split,
+            None => return,
+        };
+        {
+            let title = string_attr(main_window, "TITLE")
+                .or_else(|| main_window.name.clone())
+                .unwrap_or_else(|| "Main Window".to_string());
+            let main_name = main_window.name.clone().unwrap_or_else(|| "main".to_string());
+            let mut main_node = main_window.clone();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading(&title);
+                self.render_node(ui, &mut main_node, &format!("/{}", main_name));
+            });
+        }
+        for (i, w) in extra_windows.iter().enumerate() {
             let title = string_attr(w, "TITLE").unwrap_or_else(|| w.name.clone().unwrap_or_else(|| format!("Window {}", i+1)));
             let open = Rc::new(RefCell::new(true));
             let mut open_val = true;
@@ -143,6 +165,18 @@ impl eframe::App for QbxApp {
         }
 
         if *self.close_requested.borrow() {
+            // The main window fills the viewport, so its ONCLOSE handlers are
+            // fired once when the application is asked to close.
+            if !*self.close_dispatched.borrow() {
+                *self.close_dispatched.borrow_mut() = true;
+                for (kind, fname, args) in &main_window.events {
+                    if kind == "ONCLOSE" {
+                        let mut a = Vec::new();
+                        for _ in args { a.push(Value::Null); }
+                        self.event_queue.borrow_mut().push((fname.clone(), a));
+                    }
+                }
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
             // keep repainting while there are pending events
@@ -152,6 +186,16 @@ impl eframe::App for QbxApp {
 }
 
 impl QbxApp {
+    /// Resolve a node's display text: an explicit TEXT attribute wins, then a
+    /// name-bound variable's current value, then the raw name.
+    fn bound_or_static_text(&self, node: &GuiNode) -> String {
+        let raw = string_attr(node, "TEXT").or_else(|| node.name.clone()).unwrap_or_default();
+        match self.interp.borrow().scopes.get(&raw) {
+            Some(v) => v.to_display(),
+            None => raw,
+        }
+    }
+
     fn render_node(&self, ui: &mut egui::Ui, node: &mut GuiNode, path: &str) {
         let k = node.kind.as_str();
         match k {
@@ -208,11 +252,11 @@ impl QbxApp {
                 });
             }
             "HEADING" => {
-                let txt = string_attr(node, "TEXT").or_else(|| node.name.clone()).unwrap_or_default();
+                let txt = self.bound_or_static_text(node);
                 ui.heading(&txt);
             }
             "LABEL" => {
-                let txt = string_attr(node, "TEXT").or_else(|| node.name.clone()).unwrap_or_default();
+                let txt = self.bound_or_static_text(node);
                 ui.label(&txt);
             }
             "TEXTBOX" | "PASSWORD" | "TEXTAREA" => {
@@ -237,6 +281,11 @@ impl QbxApp {
                     ui.add(te)
                 };
                 let changed = response.changed();
+                if !response.has_focus() {
+                    if let Some(v) = self.interp.borrow().scopes.get(&var) {
+                        buf = as_str(&v).unwrap_or_default();
+                    }
+                }
                 self.state.borrow_mut().insert(key.clone(), WidgetState::Text(buf.clone()));
                 // push back to interpreter variable
                 self.interp.borrow_mut().scopes.assign(&var, Value::Str(buf.clone())).ok();
@@ -252,23 +301,38 @@ impl QbxApp {
                 let min = num_attr(node, "MIN").unwrap_or(0.0);
                 let max = num_attr(node, "MAX").unwrap_or(1e9);
                 let key = format!("{}:{}", path, var.to_uppercase());
-                if !self.state.borrow().contains_key(&key) {
-                    let init = self.interp.borrow().scopes.get(&var).map(|v| as_int(&v).unwrap_or(0) as f64).unwrap_or(0.0);
-                    self.state.borrow_mut().insert(key.clone(), WidgetState::Number(init));
-                }
                 if let Some(l) = &label { ui.label(l); }
-                let mut n = match self.state.borrow().get(&key) { Some(WidgetState::Number(x)) => *x, _ => 0.0 };
                 let mut changed = false;
                 if k == "SPINBOX" {
+                    if !self.state.borrow().contains_key(&key) {
+                        let init = self.interp.borrow().scopes.get(&var).map(|v| as_int(&v).unwrap_or(0) as f64).unwrap_or(0.0);
+                        self.state.borrow_mut().insert(key.clone(), WidgetState::Number(init));
+                    }
+                    let mut n = match self.state.borrow().get(&key) { Some(WidgetState::Number(x)) => *x, _ => 0.0 };
                     let resp = ui.add(egui::DragValue::new(&mut n).clamp_range(min..=max).speed(0.1));
                     changed = resp.changed();
+                    self.state.borrow_mut().insert(key.clone(), WidgetState::Number(n));
+                    self.interp.borrow_mut().scopes.assign(&var, Value::Int(n as i64)).ok();
                 } else {
-                    let mut s = format!("{}", n as i64);
+                    if !self.state.borrow().contains_key(&key) {
+                        let init = self.interp.borrow().scopes.get(&var).map(|v| as_str(&v).unwrap_or_default()).unwrap_or_default();
+                        self.state.borrow_mut().insert(key.clone(), WidgetState::Text(init));
+                    }
+                    let mut s = match self.state.borrow().get(&key) { Some(WidgetState::Text(t)) => t.clone(), _ => String::new() };
                     let resp = ui.add(egui::TextEdit::singleline(&mut s).desired_width(80.0));
-                    if resp.changed() { if let Ok(v) = s.trim().parse::<f64>() { n = v.max(min).min(max); changed = true; } }
+                    if resp.changed() {
+                        if let Ok(v) = s.trim().parse::<f64>() {
+                            let clamped = v.max(min).min(max);
+                            self.interp.borrow_mut().scopes.assign(&var, Value::Int(clamped as i64)).ok();
+                            changed = true;
+                        }
+                    }
+                    if !resp.has_focus() {
+                        let cur = self.interp.borrow().scopes.get(&var).map(|v| as_int(&v).unwrap_or(0)).unwrap_or(0);
+                        s = format!("{}", cur);
+                    }
+                    self.state.borrow_mut().insert(key.clone(), WidgetState::Text(s));
                 }
-                self.state.borrow_mut().insert(key.clone(), WidgetState::Number(n));
-                self.interp.borrow_mut().scopes.assign(&var, Value::Int(n as i64)).ok();
                 if changed {
                     for (kind, fname, _) in &node.events { if kind == "ONCHANGE" { self.event_queue.borrow_mut().push((fname.clone(), vec![])); } }
                 }
