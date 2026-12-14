@@ -186,6 +186,16 @@ impl eframe::App for QbxApp {
 }
 
 impl QbxApp {
+    /// Resolve a node's display text: an explicit TEXT attribute wins, then a
+    /// name-bound variable's current value, then the raw name.
+    fn bound_or_static_text(&self, node: &GuiNode) -> String {
+        let raw = string_attr(node, "TEXT").or_else(|| node.name.clone()).unwrap_or_default();
+        match self.interp.borrow().scopes.get(&raw) {
+            Some(v) => v.to_display(),
+            None => raw,
+        }
+    }
+
     fn render_node(&self, ui: &mut egui::Ui, node: &mut GuiNode, path: &str) {
         let k = node.kind.as_str();
         match k {
@@ -242,11 +252,11 @@ impl QbxApp {
                 });
             }
             "HEADING" => {
-                let txt = string_attr(node, "TEXT").or_else(|| node.name.clone()).unwrap_or_default();
+                let txt = self.bound_or_static_text(node);
                 ui.heading(&txt);
             }
             "LABEL" => {
-                let txt = string_attr(node, "TEXT").or_else(|| node.name.clone()).unwrap_or_default();
+                let txt = self.bound_or_static_text(node);
                 ui.label(&txt);
             }
             "TEXTBOX" | "PASSWORD" | "TEXTAREA" => {
@@ -271,6 +281,11 @@ impl QbxApp {
                     ui.add(te)
                 };
                 let changed = response.changed();
+                if !response.has_focus() {
+                    if let Some(v) = self.interp.borrow().scopes.get(&var) {
+                        buf = as_str(&v).unwrap_or_default();
+                    }
+                }
                 self.state.borrow_mut().insert(key.clone(), WidgetState::Text(buf.clone()));
                 // push back to interpreter variable
                 self.interp.borrow_mut().scopes.assign(&var, Value::Str(buf.clone())).ok();
