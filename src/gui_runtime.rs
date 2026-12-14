@@ -286,23 +286,38 @@ impl QbxApp {
                 let min = num_attr(node, "MIN").unwrap_or(0.0);
                 let max = num_attr(node, "MAX").unwrap_or(1e9);
                 let key = format!("{}:{}", path, var.to_uppercase());
-                if !self.state.borrow().contains_key(&key) {
-                    let init = self.interp.borrow().scopes.get(&var).map(|v| as_int(&v).unwrap_or(0) as f64).unwrap_or(0.0);
-                    self.state.borrow_mut().insert(key.clone(), WidgetState::Number(init));
-                }
                 if let Some(l) = &label { ui.label(l); }
-                let mut n = match self.state.borrow().get(&key) { Some(WidgetState::Number(x)) => *x, _ => 0.0 };
                 let mut changed = false;
                 if k == "SPINBOX" {
+                    if !self.state.borrow().contains_key(&key) {
+                        let init = self.interp.borrow().scopes.get(&var).map(|v| as_int(&v).unwrap_or(0) as f64).unwrap_or(0.0);
+                        self.state.borrow_mut().insert(key.clone(), WidgetState::Number(init));
+                    }
+                    let mut n = match self.state.borrow().get(&key) { Some(WidgetState::Number(x)) => *x, _ => 0.0 };
                     let resp = ui.add(egui::DragValue::new(&mut n).clamp_range(min..=max).speed(0.1));
                     changed = resp.changed();
+                    self.state.borrow_mut().insert(key.clone(), WidgetState::Number(n));
+                    self.interp.borrow_mut().scopes.assign(&var, Value::Int(n as i64)).ok();
                 } else {
-                    let mut s = format!("{}", n as i64);
+                    if !self.state.borrow().contains_key(&key) {
+                        let init = self.interp.borrow().scopes.get(&var).map(|v| as_str(&v).unwrap_or_default()).unwrap_or_default();
+                        self.state.borrow_mut().insert(key.clone(), WidgetState::Text(init));
+                    }
+                    let mut s = match self.state.borrow().get(&key) { Some(WidgetState::Text(t)) => t.clone(), _ => String::new() };
                     let resp = ui.add(egui::TextEdit::singleline(&mut s).desired_width(80.0));
-                    if resp.changed() { if let Ok(v) = s.trim().parse::<f64>() { n = v.max(min).min(max); changed = true; } }
+                    if resp.changed() {
+                        if let Ok(v) = s.trim().parse::<f64>() {
+                            let clamped = v.max(min).min(max);
+                            self.interp.borrow_mut().scopes.assign(&var, Value::Int(clamped as i64)).ok();
+                            changed = true;
+                        }
+                    }
+                    if !resp.has_focus() {
+                        let cur = self.interp.borrow().scopes.get(&var).map(|v| as_int(&v).unwrap_or(0)).unwrap_or(0);
+                        s = format!("{}", cur);
+                    }
+                    self.state.borrow_mut().insert(key.clone(), WidgetState::Text(s));
                 }
-                self.state.borrow_mut().insert(key.clone(), WidgetState::Number(n));
-                self.interp.borrow_mut().scopes.assign(&var, Value::Int(n as i64)).ok();
                 if changed {
                     for (kind, fname, _) in &node.events { if kind == "ONCHANGE" { self.event_queue.borrow_mut().push((fname.clone(), vec![])); } }
                 }
